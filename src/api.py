@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import logging
+import operator
 import os
 import re
+from typing import Annotated, TypedDict
 from enum import Enum
 
 import httpx
 from fastapi import FastAPI, HTTPException
+from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
@@ -135,6 +138,47 @@ async def retrieve(message: str, role: Role, limit: int = 3) -> list[dict]:
     return [doc for _, doc in scored[:limit]]
 
 
+class AssistantState(TypedDict, total=False):
+    message: str
+    role: Role
+    documents: list[dict]
+    answer: str
+    activity: Annotated[list[str], operator.add]
+
+
+async def supervisor_node(state: AssistantState) -> dict:
+    return {"activity": ["supervisor: selected knowledge retrieval and grounded response"]}
+
+
+async def retrieval_node(state: AssistantState) -> dict:
+    documents = await retrieve(state["message"], state["role"])
+    return {
+        "documents": documents,
+        "activity": [f"retrieval: found {len(documents)} matching permitted document(s)"],
+    }
+
+
+async def response_node(state: AssistantState) -> dict:
+    answer, event = await generate_answer(state["message"], state.get("documents", []))
+    return {"answer": answer, "activity": [event]}
+
+
+def build_assistant_graph():
+    """Build the first visible supervisor -> retrieval -> response workflow."""
+    graph = StateGraph(AssistantState)
+    graph.add_node("supervisor", supervisor_node)
+    graph.add_node("retrieval", retrieval_node)
+    graph.add_node("response", response_node)
+    graph.add_edge(START, "supervisor")
+    graph.add_edge("supervisor", "retrieval")
+    graph.add_edge("retrieval", "response")
+    graph.add_edge("response", END)
+    return graph.compile()
+
+
+assistant_graph = build_assistant_graph()
+
+
 @app.get("/health")
 async def health() -> dict[str, str]:
     return {"status": "ok"}
@@ -146,17 +190,16 @@ async def chat(request: ChatRequest) -> ChatResponse:
     if not message:
         raise HTTPException(status_code=422, detail="Message cannot be blank.")
 
-    activity = ["supervisor: classify request", "retrieval: searching permitted mock documents"]
     logger.info("chat_started user_id=%s role=%s", request.user_id, request.role.value)
     try:
-        results = await retrieve(message, request.role)
+        state = await assistant_graph.ainvoke(
+            {"message": message, "role": request.role, "activity": []}
+        )
     except Exception:
-        logger.exception("retrieval_failed user_id=%s", request.user_id)
-        raise HTTPException(status_code=503, detail="Knowledge search is temporarily unavailable.")
+        logger.exception("agent_graph_failed user_id=%s", request.user_id)
+        raise HTTPException(status_code=503, detail="The assistant workflow is temporarily unavailable.")
 
-    activity.append(f"retrieval: found {len(results)} matching document(s)")
-    answer, generation_event = await generate_answer(message, results)
+    results = state.get("documents", [])
     citations = [Citation(document_id=d["id"], title=d["title"], department=d["department"], excerpt=d["text"]) for d in results]
-    activity.append(generation_event)
     logger.info("chat_completed user_id=%s citations=%d", request.user_id, len(citations))
-    return ChatResponse(answer=answer, citations=citations, activity=activity)
+    return ChatResponse(answer=state["answer"], citations=citations, activity=state.get("activity", []))
