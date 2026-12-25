@@ -1,0 +1,42 @@
+[
+  {
+    "id": "INC-1042",
+    "title": "Payment outage incident report",
+    "department": "payments",
+    "access_level": "internal",
+    "created_date": "2025-02-14",
+    "text": "On 2025-02-14, payment requests failed after the database connection pool reached its configured limit. The payment service could not obtain connections quickly enough, causing request timeouts. The team increased the pool size and added an alert for connection saturation."
+  },
+  {
+    "id": "INC-1108",
+    "title": "Payment gateway latency incident",
+    "department": "payments",
+    "access_level": "internal",
+    "created_date": "2025-06-03",
+    "text": "Customers experienced delayed card payments when the upstream gateway latency increased. Retry traffic amplified the load. The team applied a temporary circuit breaker and coordinated with the gateway provider. Follow-up work added latency dashboards and bounded retries."
+  },
+  {
+    "id": "RUN-021",
+    "title": "Payment service recovery runbook",
+    "department": "payments",
+    "access_level": "internal",
+    "created_date": "2025-01-10",
+    "text": "For payment timeouts, check database connection pool saturation, inspect gateway latency, and verify the latest deployment. Check error rates and retry volume. Escalate to the Payments on-call engineer if errors persist. Record the incident timeline and customer impact."
+  },
+  {
+    "id": "ARCH-014",
+    "title": "Payment platform architecture overview",
+    "department": "payments",
+    "access_level": "internal",
+    "created_date": "2025-03-18",
+    "text": "The payment API validates requests and sends transactions to the gateway adapter. A relational database stores transaction state. Connection pools are bounded to protect the database. The platform uses timeouts, idempotency keys, and circuit breakers to reduce the impact of downstream failures."
+  },
+  {
+    "id": "POL-008",
+    "title": "Customer data handling policy",
+    "department": "security",
+    "access_level": "restricted",
+    "created_date": "2025-01-01",
+    "text": "Customer personal data must only be accessed by authorized staff for a documented business purpose. Never include secrets, credentials, or unnecessary personal data in chat responses. Access to restricted policy documents is limited to administrators in this prototype."
+  }
+]

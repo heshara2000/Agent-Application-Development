@@ -3,7 +3,6 @@ from __future__ import annotations
 import logging
 import operator
 import os
-import re
 from typing import Annotated, TypedDict
 from enum import Enum
 
@@ -11,6 +10,7 @@ import httpx
 from fastapi import FastAPI, HTTPException
 from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field
+from src.knowledge import retriever
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("knowledge_assistant")
@@ -43,22 +43,6 @@ class ChatResponse(BaseModel):
     activity: list[str]
 
 
-# Mock documents are deliberately small. Replace this list with an ingestion pipeline.
-DOCUMENTS = [
-    {
-        "id": "INC-1042", "title": "Payment outage incident report", "department": "payments",
-        "access_level": "internal", "text": "On 2025-02-14, payment requests failed after a connection pool limit was reached. The team raised the pool size and added an alert for saturation.",
-    },
-    {
-        "id": "RUN-021", "title": "Payment service recovery runbook", "department": "payments",
-        "access_level": "internal", "text": "For payment timeouts, check database connection pool saturation, inspect gateway latency, and verify the latest deployment. Escalate to the Payments on-call engineer if errors persist.",
-    },
-    {
-        "id": "POL-008", "title": "Customer data handling policy", "department": "security",
-        "access_level": "restricted", "text": "Customer personal data must only be accessed by authorized staff for a documented business purpose. Never include secrets or personal data in chat responses.",
-    },
-]
-
 ROLE_CLEARANCE = {Role.viewer: {"internal"}, Role.analyst: {"internal"}, Role.administrator: {"internal", "restricted"}}
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 
@@ -69,7 +53,7 @@ async def generate_answer(message: str, documents: list[dict]) -> tuple[str, str
         return "I could not find supporting information in the currently indexed mock documents. Try a more specific query.", "response: no evidence found; skipped model call"
 
     def evidence_fallback(reason: str) -> tuple[str, str]:
-        excerpts = "\n".join(f'[{doc["id"]}] {doc["text"]}' for doc in documents)
+        excerpts = "\n".join(f'[{doc["document_id"]}] {doc["text"]}' for doc in documents)
         return (
             "The AI answer service is unavailable, so here are the matching source excerpts:\n\n" + excerpts,
             f"response: model unavailable ({reason}); returned source excerpts",
@@ -80,7 +64,7 @@ async def generate_answer(message: str, documents: list[dict]) -> tuple[str, str
         return evidence_fallback("OPENAI_API_KEY not set")
 
     evidence = "\n\n".join(
-        f'[{doc["id"]}] {doc["title"]}\n{doc["text"]}' for doc in documents
+        f'[{doc["document_id"]}] {doc["title"]}\n{doc["text"]}' for doc in documents
     )
     instructions = (
         "You are an internal knowledge assistant. Answer only from the evidence provided. "
@@ -119,23 +103,16 @@ async def generate_answer(message: str, documents: list[dict]) -> tuple[str, str
         logger.exception("llm_request_failed")
         # Keep the API useful during provider outages, invalid model settings, or key issues.
         # Log the provider exception on the backend, but do not expose it to the chat user.
-        return evidence_fallback(type(exc).__name__)
-
-
-async def retrieve(message: str, role: Role, limit: int = 3) -> list[dict]:
-    """Starter keyword retrieval. The async interface can later wrap hybrid Pinecone search."""
-    terms = set(re.findall(r"[a-z0-9]+", message.lower()))
-    allowed = ROLE_CLEARANCE[role]
-    scored = []
-    for doc in DOCUMENTS:
-        if doc["access_level"] not in allowed:
-            continue
-        text = f'{doc["title"]} {doc["text"]}'.lower()
-        score = sum(1 for term in terms if term in text)
-        if score:
-            scored.append((score, doc))
-    scored.sort(key=lambda item: item[0], reverse=True)
-    return [doc for _, doc in scored[:limit]]
+        if isinstance(exc, httpx.HTTPStatusError):
+            try:
+                provider_error = exc.response.json().get("error", {})
+            except ValueError:
+                provider_error = {}
+            provider_code = provider_error.get("code") or provider_error.get("type") or "unavailable"
+            reason = f"HTTP {exc.response.status_code}; provider code={provider_code}"
+        else:
+            reason = type(exc).__name__
+        return evidence_fallback(reason)
 
 
 class AssistantState(TypedDict, total=False):
@@ -151,10 +128,11 @@ async def supervisor_node(state: AssistantState) -> dict:
 
 
 async def retrieval_node(state: AssistantState) -> dict:
-    documents = await retrieve(state["message"], state["role"])
+    allowed_access = ROLE_CLEARANCE[state["role"]]
+    documents, retrieval_mode = await retriever.search(state["message"], allowed_access)
     return {
         "documents": documents,
-        "activity": [f"retrieval: found {len(documents)} matching permitted document(s)"],
+        "activity": [f"retrieval: found {len(documents)} matching permitted chunk(s)", retrieval_mode],
     }
 
 
@@ -200,6 +178,17 @@ async def chat(request: ChatRequest) -> ChatResponse:
         raise HTTPException(status_code=503, detail="The assistant workflow is temporarily unavailable.")
 
     results = state.get("documents", [])
-    citations = [Citation(document_id=d["id"], title=d["title"], department=d["department"], excerpt=d["text"]) for d in results]
+    citations_by_id = {}
+    for doc in results:
+        citations_by_id.setdefault(
+            doc["document_id"],
+            Citation(
+                document_id=doc["document_id"],
+                title=doc["title"],
+                department=doc["department"],
+                excerpt=doc["text"],
+            ),
+        )
+    citations = list(citations_by_id.values())
     logger.info("chat_completed user_id=%s citations=%d", request.user_id, len(citations))
     return ChatResponse(answer=state["answer"], citations=citations, activity=state.get("activity", []))
