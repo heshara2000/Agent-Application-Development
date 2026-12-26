@@ -37,4 +37,8 @@ The app chunks `data/documents.json`, runs Pinecone BM25 and integrated dense em
    streamlit run src/ui.py
    ```
 
-If Pinecone or embedding credentials are missing, or the dense search call fails, the app falls back to local BM25 and reports that retrieval mode in the activity panel. Do not put real company or customer data in this prototype's sample index.
+If Pinecone credentials are missing or Pinecone search fails, the app falls back to local BM25 and reports that retrieval mode in the activity panel. Do not put real company or customer data in this prototype's sample index.
+
+## LangSmith tracing
+
+Set `LANGSMITH_TRACING=true`, `LANGSMITH_API_KEY`, and `LANGSMITH_PROJECT` in `.env`, then restart the API. LangGraph records the graph run and node transitions; explicit retriever and answer-generation spans make those steps easy to inspect. Traces include the mock query, retrieved excerpts, and generated answer.

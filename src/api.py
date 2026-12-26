@@ -9,6 +9,7 @@ from enum import Enum
 import httpx
 from fastapi import FastAPI, HTTPException
 from langgraph.graph import END, START, StateGraph
+from langsmith import traceable
 from pydantic import BaseModel, Field
 from src.knowledge import retriever
 
@@ -47,6 +48,7 @@ ROLE_CLEARANCE = {Role.viewer: {"internal"}, Role.analyst: {"internal"}, Role.ad
 OPENAI_RESPONSES_URL = "https://api.openai.com/v1/responses"
 
 
+@traceable(name="grounded_answer_generation", run_type="llm")
 async def generate_answer(message: str, documents: list[dict]) -> tuple[str, str]:
     """Generate a cited answer from retrieved text; return a clear fallback without a key."""
     if not documents:
@@ -171,7 +173,12 @@ async def chat(request: ChatRequest) -> ChatResponse:
     logger.info("chat_started user_id=%s role=%s", request.user_id, request.role.value)
     try:
         state = await assistant_graph.ainvoke(
-            {"message": message, "role": request.role, "activity": []}
+            {"message": message, "role": request.role, "activity": []},
+            config={
+                "run_name": "enterprise_assistant_turn",
+                "tags": ["lead-ai-assessment", "rag"],
+                "metadata": {"role": request.role.value},
+            },
         )
     except Exception:
         logger.exception("agent_graph_failed user_id=%s", request.user_id)

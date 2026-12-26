@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Iterable
 
 from dotenv import load_dotenv
+from langsmith import traceable
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # This local assessment app uses the repository's .env as its config source.
@@ -142,6 +143,7 @@ class HybridRetriever:
         self.bm25 = BM25Index(self.chunks)
         self._index = None
 
+    @traceable(name="hybrid_document_retrieval", run_type="retriever")
     async def search(self, query: str, allowed_access: set[str], top_k: int = 4) -> tuple[list[dict], str]:
         keyword_results = self.bm25.search(query, allowed_access, top_k * 3)
         index_name = os.getenv("PINECONE_INDEX_NAME")
