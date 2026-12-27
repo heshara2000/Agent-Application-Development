@@ -1,3 +1,4 @@
+import json
 import os
 
 import httpx
@@ -7,12 +8,13 @@ API_URL = os.getenv("ASSISTANT_API_URL", "http://127.0.0.1:8000")
 
 st.set_page_config(page_title="Knowledge Assistant", page_icon="📚")
 st.title("Enterprise Knowledge Assistant")
-st.caption("Prototype: keyword search over mock internal documents")
+st.caption("Prototype: grounded answers with server-assigned demo roles")
 
 with st.sidebar:
     st.subheader("Demo identity")
-    user_id = st.text_input("User ID", "demo-user")
-    role = st.selectbox("Role", ["viewer", "analyst", "administrator"])
+    username = st.selectbox("Demo account", ["viewer", "analyst", "administrator"])
+    password = st.text_input("Password", type="password")
+    st.caption("Role is assigned by the API after the demo account is authenticated.")
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -30,19 +32,45 @@ for item in st.session_state.messages:
                     st.write(f"• {event}")
 
 if prompt := st.chat_input("Ask about an internal document"):
+    if not password:
+        st.error("Enter the selected demo account's password in the sidebar first.")
+        st.stop()
     st.session_state.messages.append({"role": "user", "content": prompt})
     with st.chat_message("user"):
         st.markdown(prompt)
     with st.chat_message("assistant"):
+        status_box = st.status("Starting the assistant...", expanded=True)
+        answer_area = st.empty()
         try:
-            response = httpx.post(
-                f"{API_URL}/chat",
-                json={"user_id": user_id, "role": role, "message": prompt},
-                timeout=20,
-            )
-            response.raise_for_status()
-            data = response.json()
-            st.markdown(data["answer"])
+            response_data = None
+            streamed_answer = ""
+            with httpx.stream(
+                "POST",
+                f"{API_URL}/chat/stream",
+                json={"username": username, "password": password, "message": prompt},
+                timeout=httpx.Timeout(120.0, connect=10.0),
+            ) as response:
+                response.raise_for_status()
+                for line in response.iter_lines():
+                    if not line.startswith("data:"):
+                        continue
+                    event = json.loads(line[len("data:") :].strip())
+                    if event["type"] == "status":
+                        status_box.write(event["message"])
+                        status_box.update(label=event["message"], state="running")
+                    elif event["type"] == "token":
+                        streamed_answer += event["delta"]
+                        answer_area.markdown(streamed_answer + "▌")
+                    elif event["type"] == "final":
+                        response_data = event["response"]
+                    elif event["type"] == "error":
+                        raise RuntimeError(event["message"])
+
+            if response_data is None:
+                raise RuntimeError("The assistant stream ended before returning a final response.")
+            data = response_data
+            answer_area.markdown(data["answer"])
+            status_box.update(label="Answer complete", state="complete", expanded=False)
             with st.expander("Evidence"):
                 if data["citations"]:
                     for citation in data["citations"]:
@@ -54,5 +82,17 @@ if prompt := st.chat_input("Ask about an internal document"):
                 for event in data["activity"]:
                     st.write(f"• {event}")
             st.session_state.messages.append({"role": "assistant", "content": data["answer"], "citations": data["citations"], "activity": data["activity"]})
+        except httpx.HTTPStatusError as exc:
+            status_box.update(label="Request failed", state="error")
+            if exc.response.status_code == 401:
+                st.error("Login failed. Check the demo account password in your .env file.")
+            elif exc.response.status_code == 429:
+                st.error("You have reached this account's request limit. Wait briefly and try again.")
+            else:
+                st.error(f"Assistant request failed (HTTP {exc.response.status_code}).")
         except httpx.HTTPError as exc:
+            status_box.update(label="Connection problem", state="error")
             st.error(f"Could not reach the assistant API: {exc}")
+        except RuntimeError as exc:
+            status_box.update(label="Assistant failed", state="error")
+            st.error(str(exc))
