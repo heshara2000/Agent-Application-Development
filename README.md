@@ -49,6 +49,48 @@ Broad prompts containing signals such as “summarize”, “recurring”, “co
 
 ## Demo authentication and rate limit
 
-The API maps the `viewer`, `analyst`, and `administrator` demo accounts to roles on the server. Set their passwords in `.env`; the example values are for local assessment demos only. The browser sends the username and password with each chat request, and the backend decides the role rather than trusting a role sent by the UI. Viewer and analyst can search internal documents; administrator can also retrieve restricted documents. Analytics and MCP tools are not implemented yet. The token bucket is per account and configurable with `RATE_LIMIT_CAPACITY` and `RATE_LIMIT_REFILL_PER_MINUTE`. It is in-memory and resets when the API process restarts, which is suitable for this single-process prototype but not a multi-instance deployment.
+The API maps the `viewer`, `analyst`, and `administrator` demo accounts to roles on the server. Set their passwords in `.env`; the example values are for local assessment demos only. The browser sends the username and password with each chat request, and the backend decides the role rather than trusting a role sent by the UI. Viewer and analyst can search internal documents; administrator can also retrieve restricted documents. Analyst and administrator can run the Python analysis tool; viewers receive an explicit denial for analytics requests. MCP tools are not implemented yet. The token bucket is per account and configurable with `RATE_LIMIT_CAPACITY` and `RATE_LIMIT_REFILL_PER_MINUTE`. It is in-memory and resets when the API process restarts, which is suitable for this single-process prototype but not a multi-instance deployment.
 
-The Streamlit client uses `/chat/stream` to show graph progress as it runs and stream the final answer text as the model generates it. A streamed interface makes progress visible; it does not reduce provider or research latency. The configured token bucket still limits burst requests per account.
+## Conversation memory
+
+Conversation memory lets a user ask a follow-up such as “How did they fix it?” after asking “What caused the payment outage?” The app keeps enough of the earlier exchange to understand what “they” and “it” mean.
+
+### What happens on each turn
+
+1. When the Streamlit page starts a chat, it creates a random `session_id` and keeps it in `st.session_state`. That state survives the normal reruns Streamlit performs while the same browser page is open.
+2. Streamlit sends the same `session_id`, the selected username, and the new message to `/chat/stream` each time. Switching demo usernames creates a fresh session ID and clears the messages shown in that page.
+3. The API builds a memory key from the username and session ID. For example, `viewer:9f...` identifies one viewer's conversation. The API loads that key's recent messages from the `SessionMemory` dictionary before starting the LangGraph workflow.
+4. The graph's memory node reports how many earlier messages were loaded. For a short follow-up containing words such as “it”, “they”, “that”, or “what about”, retrieval adds up to the last two user questions to the current search query. This helps Pinecone find the right documents again.
+5. The answer model receives the recent conversation as reference context, along with the documents retrieved for this turn. Conversation history can clarify what a follow-up refers to, but it is not treated as factual evidence. The answer must still be grounded in retrieved documents and pass citation validation.
+6. After the graph finishes, the API saves the current user question and assistant answer under the same key. The agent activity shows the number of prior messages loaded and confirms when the turn was stored.
+
+### Limits and where the history lives
+
+`SessionMemory` is a Python dictionary in the API process; it does not write history to Pinecone, a file, or a database. It is therefore temporary: restarting Uvicorn clears it, and a different API process cannot see it. The current demo keeps at most `MEMORY_MAX_MESSAGES` messages per account/session (default 12, meaning up to six user/assistant exchanges), expires a session after one hour without activity, and caps the number of sessions at 1,000 by removing the least recently updated one when full. These values are configured in `src/api.py`; the message limit can be changed in `.env` with `MEMORY_MAX_MESSAGES`.
+
+The in-memory lock protects dictionary updates when requests overlap. It does not make this storage durable or shared across multiple API workers. A production deployment that needs history after restarts or across workers should replace `SessionMemory` with a persistent store and define retention and deletion rules.
+
+### Try it
+
+Keep the same browser page and demo account, then ask these questions in order:
+
+```text
+What caused the payment outage?
+How did they fix it?
+```
+
+On the second turn, the activity should say that prior messages were loaded. Its retrieval uses the earlier user question to interpret the follow-up, while the final factual answer is supported by freshly retrieved evidence. Opening a new browser session, changing the account, or restarting the API gives you a new/empty history.
+
+## Tool calling and role checks
+
+The graph exposes two traced tools. The `knowledge_search_tool` runs for chat requests and searches within the access levels assigned to the authenticated role. The supervisor flags simple structured-analysis requests such as “how many”, “count”, or “breakdown”. For analyst and administrator roles, the graph then calls `python_analysis_tool` on the retrieved results. That tool deduplicates chunks by source document ID, counts incident reports and documents by department, and finds the date range. The response model receives these computed values as analysis notes, then writes a cited answer from the retrieved excerpts.
+
+Viewers may use knowledge search but cannot run the analysis tool. A viewer's analytics request ends with a visible authorization denial. Tool start/completion, retrieval mode, counts, and authorization decisions appear in the live activity panel and in LangSmith traces. This Python tool performs basic metadata analysis; it does not determine incident root causes. MCP remains a lower-priority follow-up from the assessment and is not implemented in this prototype yet.
+
+To try it, sign in as `analyst` and ask: `How many incident reports and unique documents were found for payment outages?` Then ask the same question as `viewer` and confirm the analytics tool is denied.
+
+The Streamlit client uses `/chat/stream` to show graph progress while it runs. The final answer is emitted in chunks after citation validation completes. This keeps unverified text out of the UI; streaming makes progress visible but does not reduce provider or research latency. The configured token bucket still limits burst requests per account.
+
+## Guardrails
+
+The API validates message length and rejects a small set of instruction-override and secret-extraction patterns. Retrieved chunks are rechecked for role access and malformed fields; chunks matching the same instruction-like patterns are excluded from model context. Generated answers must cite document IDs from the retrieved set or the API returns source excerpts instead. These are prototype, pattern-based checks and should be expanded with a broader security evaluation before production use.

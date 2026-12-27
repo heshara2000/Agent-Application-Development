@@ -1,5 +1,6 @@
 import json
 import os
+import uuid
 
 import httpx
 import streamlit as st
@@ -15,6 +16,13 @@ with st.sidebar:
     username = st.selectbox("Demo account", ["viewer", "analyst", "administrator"])
     password = st.text_input("Password", type="password")
     st.caption("Role is assigned by the API after the demo account is authenticated.")
+
+if st.session_state.get("active_username") != username:
+    st.session_state.active_username = username
+    st.session_state.session_id = uuid.uuid4().hex
+    st.session_state.messages = []
+elif "session_id" not in st.session_state:
+    st.session_state.session_id = uuid.uuid4().hex
 
 if "messages" not in st.session_state:
     st.session_state.messages = []
@@ -47,7 +55,12 @@ if prompt := st.chat_input("Ask about an internal document"):
             with httpx.stream(
                 "POST",
                 f"{API_URL}/chat/stream",
-                json={"username": username, "password": password, "message": prompt},
+                json={
+                    "username": username,
+                    "password": password,
+                    "session_id": st.session_state.session_id,
+                    "message": prompt,
+                },
                 timeout=httpx.Timeout(120.0, connect=10.0),
             ) as response:
                 response.raise_for_status()
@@ -86,6 +99,8 @@ if prompt := st.chat_input("Ask about an internal document"):
             status_box.update(label="Request failed", state="error")
             if exc.response.status_code == 401:
                 st.error("Login failed. Check the demo account password in your .env file.")
+            elif exc.response.status_code == 422:
+                st.error("The request was rejected by input validation. Rephrase it and try again.")
             elif exc.response.status_code == 429:
                 st.error("You have reached this account's request limit. Wait briefly and try again.")
             else:
