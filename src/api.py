@@ -474,7 +474,8 @@ async def python_analysis_tool(documents: list[dict]) -> dict:
 async def analysis_node(state: AssistantState) -> dict:
     """Run the Python analysis tool on retrieved documents for allowed roles."""
     await emit_stream_event("status", message="tool: python_analysis_tool running")
-    result = await python_analysis_tool(state.get("documents", []))
+    documents = state.get("documents", [])
+    result = await python_analysis_tool(documents)
     event = (
         "analysis: Python tool counted "
         f"{result['unique_documents']} unique document(s), including "
@@ -482,7 +483,40 @@ async def analysis_node(state: AssistantState) -> dict:
     )
     await emit_stream_event("status", message=event)
     await emit_stream_event("status", message="tool: python_analysis_tool completed")
-    return {"analysis_result": result, "activity": [event]}
+
+    if not result["unique_documents"]:
+        answer = "No matching documents were retrieved, so there are no documents to count."
+    else:
+        incident_sources = ", ".join(f'[{document_id}]' for document_id in result["incident_ids"])
+        all_sources = ", ".join(f'[{document_id}]' for document_id in result["source_ids"])
+        answer = (
+            f"Among the {result['unique_documents']} unique retrieved documents, "
+            f"{result['incident_reports']} are incident reports. "
+        )
+        if incident_sources:
+            answer += f"The incident reports are {incident_sources}. "
+        answer += f"The retrieved source documents are {all_sources}."
+        if result["documents_by_department"]:
+            department_counts = ", ".join(
+                f"{department}: {count}"
+                for department, count in result["documents_by_department"].items()
+            )
+            answer += f" Department counts: {department_counts}."
+        if result["date_range"]:
+            answer += (
+                f" Their date range is {result['date_range']['first']} through "
+                f"{result['date_range']['last']}."
+            )
+        citations_valid, citation_reason = validate_answer_citations(answer, documents)
+        if not citations_valid:
+            answer = "The analysis result could not be matched to the retrieved source citations."
+            event += f"; citation validation failed ({citation_reason})"
+        else:
+            event += "; citation validation passed"
+
+    response_event = "response: returned structured Python analysis with retrieved-source citations"
+    await emit_stream_event("status", message=response_event)
+    return {"analysis_result": result, "answer": answer, "activity": [event, response_event]}
 
 
 async def tool_access_denied_node(state: AssistantState) -> dict:
@@ -606,7 +640,7 @@ def build_assistant_graph():
             "response": "response",
         },
     )
-    graph.add_edge("analysis", "response")
+    graph.add_edge("analysis", END)
     graph.add_edge("tool_access_denied", END)
     graph.add_edge("research", "response")
     graph.add_edge("response", END)
