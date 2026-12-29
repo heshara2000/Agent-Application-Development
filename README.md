@@ -1,5 +1,7 @@
 # Enterprise Knowledge Assistant prototype
 
+Architecture diagrams and the request lifecycle are documented in [docs/architecture.md](docs/architecture.md).
+
 ## Hybrid retrieval setup
 
 The app chunks `data/documents.json`, runs Pinecone BM25 and integrated dense embedding searches, and combines their rankings with reciprocal rank fusion. Results are filtered by the user's allowed access level and retain their document IDs for citations. A local BM25 index is used if Pinecone is not configured or unavailable.
